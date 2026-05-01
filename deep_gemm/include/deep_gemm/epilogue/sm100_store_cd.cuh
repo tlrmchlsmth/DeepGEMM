@@ -25,7 +25,8 @@ sm100_store_cd(const utils::PatternVisitor<pattern_cd_t>& smem_cd, uint32_t& tma
                const uint32_t& base_m_idx, const uint32_t& base_n_idx, const uint32_t& batch_idx,
                const uint32_t& epilogue_warp_idx, const uint32_t& lane_idx,
                const cutlass::arch::ClusterTransactionBarrier* tmem_empty_barrier,
-               const cute::TmaDescriptor& tensor_map_cd) {
+               const cute::TmaDescriptor& tensor_map_cd,
+               const bool is_valid = true) {
     // TMA checks
     constexpr uint32_t kNumBankGroupBytes = 16;
     constexpr uint32_t kNumElemsPerBankGroup = kNumBankGroupBytes / sizeof(cd_dtype_t);
@@ -82,28 +83,32 @@ sm100_store_cd(const utils::PatternVisitor<pattern_cd_t>& smem_cd, uint32_t& tma
                                 row * (kNumBankGroupBytes * 8) + col * kNumBankGroupBytes;  // In-atom offset
 
                 // Load from tensor memory, store into shared memory
-                uint32_t values[kNumElemsPerBankGroup];
-                if constexpr (cute::is_same_v<cd_dtype_t, float>) {
-                    // For FP32 output, read and store
-                    DG_STATIC_ASSERT(kNumElemsPerBankGroup == 4, "Invalid type");
-                    cute::SM100_TMEM_LOAD_32dp32b4x::copy(tmem_addr,
-                        values[0], values[1], values[2], values[3]);
-                    cutlass::arch::fence_view_async_tmem_load();
-                    ptx::st_shared(smem_ptr, values[0], values[1], values[2], values[3]);
+                if (is_valid) {
+                    uint32_t values[kNumElemsPerBankGroup];
+                    if constexpr (cute::is_same_v<cd_dtype_t, float>) {
+                        // For FP32 output, read and store
+                        DG_STATIC_ASSERT(kNumElemsPerBankGroup == 4, "Invalid type");
+                        cute::SM100_TMEM_LOAD_32dp32b4x::copy(tmem_addr,
+                            values[0], values[1], values[2], values[3]);
+                        cutlass::arch::fence_view_async_tmem_load();
+                        ptx::st_shared(smem_ptr, values[0], values[1], values[2], values[3]);
+                    } else {
+                        // For BF16 output, read, cast and store
+                        DG_STATIC_ASSERT(kNumElemsPerBankGroup == 8 and cute::is_same_v<cd_dtype_t, cutlass::bfloat16_t>, "Invalid type");
+                        cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem_addr,
+                            values[0], values[1], values[2], values[3],
+                            values[4], values[5], values[6], values[7]);
+                        cutlass::arch::fence_view_async_tmem_load();
+                        ptx::st_shared(
+                            smem_ptr,
+                            math::cast_into_bf16_and_pack(values[0], values[1]),
+                            math::cast_into_bf16_and_pack(values[2], values[3]),
+                            math::cast_into_bf16_and_pack(values[4], values[5]),
+                            math::cast_into_bf16_and_pack(values[6], values[7])
+                        );
+                    }
                 } else {
-                    // For BF16 output, read, cast and store
-                    DG_STATIC_ASSERT(kNumElemsPerBankGroup == 8 and cute::is_same_v<cd_dtype_t, cutlass::bfloat16_t>, "Invalid type");
-                    cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem_addr,
-                        values[0], values[1], values[2], values[3],
-                        values[4], values[5], values[6], values[7]);
-                    cutlass::arch::fence_view_async_tmem_load();
-                    ptx::st_shared(
-                        smem_ptr,
-                        math::cast_into_bf16_and_pack(values[0], values[1]),
-                        math::cast_into_bf16_and_pack(values[2], values[3]),
-                        math::cast_into_bf16_and_pack(values[4], values[5]),
-                        math::cast_into_bf16_and_pack(values[6], values[7])
-                    );
+                    ptx::st_shared(smem_ptr, 0u, 0u, 0u, 0u);
                 }
             }
 

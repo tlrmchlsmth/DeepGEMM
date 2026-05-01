@@ -325,75 +325,85 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
                 __syncwarp();
             };
 
-            // Dynamic update of UMMA N based on effective M, when swap-AB is enabled
-            if constexpr (kSwapAB) {
-                uint32_t umma_n = scheduler.get_aligned_effective_m_in_block(m_block_idx);
-                mma::sm100::update_instr_desc_with_umma_n(instr_desc, umma_n);
-            }
-
-            // Launch MMAs
             const auto num_total_k_blocks = math::ceil_div(scheduler.current_shape_k, BLOCK_K);
-            #pragma unroll 4
-            for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
-                // Wait TMA and SF-transpose arrival
-                with_sf_full_barriers[stage_idx]->wait(phase);
-                ptx::tcgen05_after_thread_sync();
 
-                const auto a_desc_base_lo = ptx::exchange(a_desc_lo, stage_idx);
-                const auto b_desc_base_lo = ptx::exchange(b_desc_lo, stage_idx);
-                if (cute::elect_one_sync()) {
-                    // Do SF copy at certain stages
-                    // TODO: process shared memory descriptor by addition
-                    using cute_utccp_t = cute::conditional_t<kNumMulticast == 1,
-                        cute::SM100_UTCCP_4x32dp128bit_1cta, cute::SM100_UTCCP_4x32dp128bit_2cta>;
-                    const uint32_t sfa_stage_in_group_idx = k_block_idx % kNumSFAStagesPerLoad;
-                    if (sfa_stage_in_group_idx == 0) {
-                        #pragma unroll
-                        for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
-                            auto smem_ptr = smem_sfa[stage_idx] + i * kNumUTCCPAlignedElems;
-                            mma::sm100::replace_smem_desc_addr(sf_desc, smem_ptr);
-                            cute_utccp_t::copy(sf_desc, kTmemStartColOfSFA + i * 4);
-                        }
-                    }
-                    const uint32_t sfb_stage_in_group_idx = k_block_idx % kNumSFBStagesPerLoad;
-                    if (sfb_stage_in_group_idx == 0) {
-                        #pragma unroll
-                        for (uint32_t i = 0; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
-                            auto smem_ptr = smem_sfb[stage_idx] + i * kNumUTCCPAlignedElems;
-                            mma::sm100::replace_smem_desc_addr(sf_desc, smem_ptr);
-                            cute_utccp_t::copy(sf_desc, kTmemStartColOfSFB + i * 4);
-                        }
-                    }
-
-                    // Issue UMMA
-                    using mma_t = cute::conditional_t<
-                        kNumMulticast == 1, ptx::SM100_MMA_MXF8F6F4_SS, ptx::SM100_MMA_MXF8F6F4_2x1SM_SS>;
-                    #pragma unroll
-                    for (uint32_t k = 0; k < BLOCK_K / UMMA_K; ++ k) {
-                        const uint32_t sfa_id = (kGranKA == 32 ? k : sfa_stage_in_group_idx);
-                        const uint32_t sfb_id = (kGranKB == 32 ? k : sfb_stage_in_group_idx);
-                        const auto runtime_instr_desc = kSwapAB ?
-                            mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, sfb_id, sfa_id):
-                            mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, sfa_id, sfb_id);
-
-                        a_desc.lo = mma::sm100::advance_umma_desc_lo<kMajorA, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(a_desc_base_lo, 0, k * UMMA_K);
-                        b_desc.lo = mma::sm100::advance_umma_desc_lo<kMajorB, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(b_desc_base_lo, 0, k * UMMA_K);
-                        if constexpr (kSwapAB) {
-                            mma_t::fma(b_desc, a_desc, accum_stage_idx * UMMA_N,
-                                       k_block_idx > 0 or k > 0, runtime_instr_desc,
-                                       kTmemStartColOfSFB, kTmemStartColOfSFA);
-                        } else {
-                            mma_t::fma(a_desc, b_desc, accum_stage_idx * UMMA_N,
-                                       k_block_idx > 0 or k > 0, runtime_instr_desc,
-                                       kTmemStartColOfSFA, kTmemStartColOfSFB);
-                        }
-                    }
+            if (scheduler.is_computation_valid(m_block_idx, 0)) {
+                // Dynamic update of UMMA N based on effective M, when swap-AB is enabled
+                if constexpr (kSwapAB) {
+                    uint32_t umma_n = scheduler.get_aligned_effective_m_in_block(m_block_idx);
+                    mma::sm100::update_instr_desc_with_umma_n(instr_desc, umma_n);
                 }
-                __syncwarp();
 
-                // Commit to the mbarrier object
-                // No explicit `tcgen05.fence::before_thread_sync` is needed, as this is implicitly performed by `tcgen05.commit`
-                empty_barrier_arrive(k_block_idx == num_total_k_blocks - 1);
+                // Launch MMAs
+                #pragma unroll 4
+                for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
+                    // Wait TMA and SF-transpose arrival
+                    with_sf_full_barriers[stage_idx]->wait(phase);
+                    ptx::tcgen05_after_thread_sync();
+
+                    const auto a_desc_base_lo = ptx::exchange(a_desc_lo, stage_idx);
+                    const auto b_desc_base_lo = ptx::exchange(b_desc_lo, stage_idx);
+                    if (cute::elect_one_sync()) {
+                        // Do SF copy at certain stages
+                        // TODO: process shared memory descriptor by addition
+                        using cute_utccp_t = cute::conditional_t<kNumMulticast == 1,
+                            cute::SM100_UTCCP_4x32dp128bit_1cta, cute::SM100_UTCCP_4x32dp128bit_2cta>;
+                        const uint32_t sfa_stage_in_group_idx = k_block_idx % kNumSFAStagesPerLoad;
+                        if (sfa_stage_in_group_idx == 0) {
+                            #pragma unroll
+                            for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
+                                auto smem_ptr = smem_sfa[stage_idx] + i * kNumUTCCPAlignedElems;
+                                mma::sm100::replace_smem_desc_addr(sf_desc, smem_ptr);
+                                cute_utccp_t::copy(sf_desc, kTmemStartColOfSFA + i * 4);
+                            }
+                        }
+                        const uint32_t sfb_stage_in_group_idx = k_block_idx % kNumSFBStagesPerLoad;
+                        if (sfb_stage_in_group_idx == 0) {
+                            #pragma unroll
+                            for (uint32_t i = 0; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
+                                auto smem_ptr = smem_sfb[stage_idx] + i * kNumUTCCPAlignedElems;
+                                mma::sm100::replace_smem_desc_addr(sf_desc, smem_ptr);
+                                cute_utccp_t::copy(sf_desc, kTmemStartColOfSFB + i * 4);
+                            }
+                        }
+
+                        // Issue UMMA
+                        using mma_t = cute::conditional_t<
+                            kNumMulticast == 1, ptx::SM100_MMA_MXF8F6F4_SS, ptx::SM100_MMA_MXF8F6F4_2x1SM_SS>;
+                        #pragma unroll
+                        for (uint32_t k = 0; k < BLOCK_K / UMMA_K; ++ k) {
+                            const uint32_t sfa_id = (kGranKA == 32 ? k : sfa_stage_in_group_idx);
+                            const uint32_t sfb_id = (kGranKB == 32 ? k : sfb_stage_in_group_idx);
+                            const auto runtime_instr_desc = kSwapAB ?
+                                mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, sfb_id, sfa_id):
+                                mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, sfa_id, sfb_id);
+
+                            a_desc.lo = mma::sm100::advance_umma_desc_lo<kMajorA, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(a_desc_base_lo, 0, k * UMMA_K);
+                            b_desc.lo = mma::sm100::advance_umma_desc_lo<kMajorB, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(b_desc_base_lo, 0, k * UMMA_K);
+                            if constexpr (kSwapAB) {
+                                mma_t::fma(b_desc, a_desc, accum_stage_idx * UMMA_N,
+                                           k_block_idx > 0 or k > 0, runtime_instr_desc,
+                                           kTmemStartColOfSFB, kTmemStartColOfSFA);
+                            } else {
+                                mma_t::fma(a_desc, b_desc, accum_stage_idx * UMMA_N,
+                                           k_block_idx > 0 or k > 0, runtime_instr_desc,
+                                           kTmemStartColOfSFA, kTmemStartColOfSFB);
+                            }
+                        }
+                    }
+                    __syncwarp();
+
+                    // Commit to the mbarrier object
+                    // No explicit `tcgen05.fence::before_thread_sync` is needed, as this is implicitly performed by `tcgen05.commit`
+                    empty_barrier_arrive(k_block_idx == num_total_k_blocks - 1);
+                }
+            } else {
+                // Skip computation for invalid rows (m_indices == -1), drain pipeline barriers
+                #pragma unroll 4
+                for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
+                    with_sf_full_barriers[stage_idx]->wait(phase);
+                    empty_barrier_arrive(k_block_idx == num_total_k_blocks - 1);
+                }
             }
         }
 
@@ -467,6 +477,7 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
             const auto tmem_base_addr = accum_stage_idx * UMMA_N;
             const auto base_m_idx = scheduler.template get_global_idx<(not is_m_grouped_contiguous(kGemmType)), sched::IndexType::MN>(shape_m, BLOCK_M, m_block_idx);
             const auto base_n_idx = n_block_idx * BLOCK_N;
+            const bool is_valid = scheduler.is_computation_valid(m_block_idx, 0);
 
             if constexpr (kSwapAB) {
                 const auto effective_m = scheduler.get_aligned_effective_m_in_block(m_block_idx);
@@ -480,7 +491,7 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
                  effective_m,
                  epilogue_warp_idx, lane_idx,
                  tmem_empty_barriers[accum_stage_idx],
-                 tensor_map_cd);
+                 tensor_map_cd, is_valid);
             } else {
                 epilogue::sm100_store_cd<
                     BLOCK_M, BLOCK_N, STORE_BLOCK_M, STORE_BLOCK_N,
@@ -491,7 +502,7 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
                  base_m_idx, base_n_idx, scheduler.current_group_idx,
                  epilogue_warp_idx, lane_idx,
                  tmem_empty_barriers[accum_stage_idx],
-                 tensor_map_cd);
+                 tensor_map_cd, is_valid);
             }
         }
     }

@@ -26,7 +26,8 @@ sm100_store_cd_swap_ab(const utils::PatternVisitor<pattern_cd_t>& smem_cd, uint3
                        const uint32_t& effective_m,
                        const uint32_t& epilogue_warp_idx, const uint32_t& lane_idx,
                        const cutlass::arch::ClusterTransactionBarrier* tmem_empty_barrier,
-                       const cute::TmaDescriptor& tensor_map_cd) {
+                       const cute::TmaDescriptor& tensor_map_cd,
+                       const bool is_valid = true) {
     // NOTES: The epilogue requires a full warpgroup to read all 128 TMEM rows,
     //          implying STORE_BLOCK_N must be 128.
     DG_STATIC_ASSERT(STORE_BLOCK_N == 128, "STORE_BLOCK_N must be 128 to match TMEM rows");
@@ -70,9 +71,15 @@ sm100_store_cd_swap_ab(const utils::PatternVisitor<pattern_cd_t>& smem_cd, uint3
             auto smem_base_ptr = reinterpret_cast<uint8_t*>(smem_cd[tma_stage_idx]) + outer_atom_offset + inner_atom_offset;
 
             if constexpr (cute::is_same_v<cd_dtype_t, float>) {
-                // NOTES: Swizzling is not required in this case, but used here for consistency with other cases
-                cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem_addr, values[0], values[1], values[2], values[3],
-                                                                 values[4], values[5], values[6], values[7]);
+                if (is_valid) {
+                    // NOTES: Swizzling is not required in this case, but used here for consistency with other cases
+                    cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem_addr, values[0], values[1], values[2], values[3],
+                                                                     values[4], values[5], values[6], values[7]);
+                } else {
+                    #pragma unroll
+                    for (uint32_t v = 0; v < kNumSwizzleAtomRows; ++ v)
+                        values[v] = 0;
+                }
                 uint32_t col = lane_idx / 4;
 
                 #pragma unroll
@@ -83,14 +90,20 @@ sm100_store_cd_swap_ab(const utils::PatternVisitor<pattern_cd_t>& smem_cd, uint3
                     ptx::st_shared(reinterpret_cast<uint32_t*>(smem_ptr), values[row]);
                 }
             } else {
-                // Load from TMEM using `.16x256b` shape to satisfy STSM layout requirements
-                // Start from lane index 0
-                cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
-                                                       values[0], values[1], values[2], values[3]);
-                // Start from lane index 16
-                cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | 0x00100000,
-                                                       values[4], values[5], values[6], values[7]);
-                cutlass::arch::fence_view_async_tmem_load();
+                if (is_valid) {
+                    // Load from TMEM using `.16x256b` shape to satisfy STSM layout requirements
+                    // Start from lane index 0
+                    cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
+                                                           values[0], values[1], values[2], values[3]);
+                    // Start from lane index 16
+                    cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | 0x00100000,
+                                                           values[4], values[5], values[6], values[7]);
+                    cutlass::arch::fence_view_async_tmem_load();
+                } else {
+                    #pragma unroll
+                    for (uint32_t v = 0; v < kNumSwizzleAtomRows; ++ v)
+                        values[v] = 0;
+                }
 
                 // Destination shared memory address
                 uint32_t row = lane_idx % 8;

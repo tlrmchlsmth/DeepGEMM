@@ -316,67 +316,76 @@ sm100_fp8_gemm_1d1d_impl(int* grouped_layout,
                     umma_arrive(reinterpret_cast<uint64_t*>(tmem_full_barriers[accum_stage_idx]));
             };
 
-            // Launch MMAs
             const auto& num_total_k_blocks = ceil_div(scheduler.current_shape_k, BLOCK_K);
-            for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
-                // Wait TMA and SF-transpose arrival
-                with_sf_full_barriers[stage_idx]->wait(phase);
-                tcgen05_after_thread_sync();
 
-                // Do SF copy at certain stages
-                // NOTES: CUTLASS UTCCP's interface does not have `elect_one_sync`, we must do it by ourselves
-                // TODO: process shared memory descriptor by addition
-                using cute_utccp_t = cute::conditional_t<kNumMulticast == 1,
-                    cute::SM100_UTCCP_4x32dp128bit_1cta, cute::SM100_UTCCP_4x32dp128bit_2cta>;
-                const uint32_t sfa_stage_in_group_idx = k_block_idx % kNumSFAStagesPerLoad;
-                if (sfa_stage_in_group_idx == 0 and cute::elect_one_sync()) {
-                    #pragma unroll
-                    for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
-                        auto smem_ptr = smem_sfa[stage_idx] + i * kNumUTCCPAlignedElems;
-                        replace_smem_desc_addr(sf_desc, smem_ptr);
-                        cute_utccp_t::copy(sf_desc, kTmemStartColOfSFA + i * 4);
-                    }
-                }
-                const uint32_t sfb_stage_in_group_idx = k_block_idx % kNumSFBStagesPerLoad;
-                if (sfb_stage_in_group_idx == 0 and cute::elect_one_sync()) {
-                    #pragma unroll
-                    for (uint32_t i = 0; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
-                        auto smem_ptr = smem_sfb[stage_idx] + i * kNumUTCCPAlignedElems;
-                        replace_smem_desc_addr(sf_desc, smem_ptr);
-                        cute_utccp_t::copy(sf_desc, kTmemStartColOfSFB + i * 4);
-                    }
-                }
-                __syncwarp();
+            if (scheduler.is_computation_valid(m_block_idx, 0)) {
+                // Launch MMAs
+                for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
+                    // Wait TMA and SF-transpose arrival
+                    with_sf_full_barriers[stage_idx]->wait(phase);
+                    tcgen05_after_thread_sync();
 
-                // Issue UMMA in the leader CTA
-                using mma_t = cute::conditional_t<kNumMulticast == 1, SM100_MMA_MXF8F6F4_SS, SM100_MMA_MXF8F6F4_2x1SM_SS>;
-                const auto& a_desc_base_lo = __shfl_sync(0xffffffff, a_desc_lo, static_cast<int>(stage_idx));
-                const auto& b_desc_base_lo = __shfl_sync(0xffffffff, b_desc_lo, static_cast<int>(stage_idx));
-                if (cute::elect_one_sync()) {
-                    #pragma unroll
-                    for (uint32_t k = 0; k < BLOCK_K / UMMA_K; ++ k) {
-                        const uint32_t sfa_id = (kGranKA == 32 ? k : sfa_stage_in_group_idx);
-                        const uint32_t sfb_id = (kGranKB == 32 ? k : sfb_stage_in_group_idx);
-                        const auto& runtime_instr_desc = make_runtime_instr_desc_with_sf_id(instr_desc, sfa_id, sfb_id);
-
-                        b_desc.lo = advance_umma_desc_lo<kMajorB, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(b_desc_base_lo, 0, k * UMMA_K);
+                    // Do SF copy at certain stages
+                    // NOTES: CUTLASS UTCCP's interface does not have `elect_one_sync`, we must do it by ourselves
+                    // TODO: process shared memory descriptor by addition
+                    using cute_utccp_t = cute::conditional_t<kNumMulticast == 1,
+                        cute::SM100_UTCCP_4x32dp128bit_1cta, cute::SM100_UTCCP_4x32dp128bit_2cta>;
+                    const uint32_t sfa_stage_in_group_idx = k_block_idx % kNumSFAStagesPerLoad;
+                    if (sfa_stage_in_group_idx == 0 and cute::elect_one_sync()) {
                         #pragma unroll
-                        for (uint32_t w = 0; w < kNumMWaves; ++ w) {
-                            DG_STATIC_ASSERT((WAVE_BLOCK_M * BLOCK_K) % 128 == 0, "Invalid swizzling offset");
-                            a_desc.lo = advance_umma_desc_lo<kMajorA, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(a_desc_base_lo, w * WAVE_BLOCK_M * BLOCK_K, k * UMMA_K);
-                            mma_t::fma(a_desc, b_desc,
-                                       accum_stage_idx * kNumMWaves * BLOCK_N + w * BLOCK_N,
-                                       k_block_idx > 0 or k > 0,
-                                       runtime_instr_desc,
-                                       kTmemStartColOfSFA + w * (kNumUTCCPAlignedElems / 32),
-                                       kTmemStartColOfSFB);
+                        for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
+                            auto smem_ptr = smem_sfa[stage_idx] + i * kNumUTCCPAlignedElems;
+                            replace_smem_desc_addr(sf_desc, smem_ptr);
+                            cute_utccp_t::copy(sf_desc, kTmemStartColOfSFA + i * 4);
                         }
                     }
-                }
+                    const uint32_t sfb_stage_in_group_idx = k_block_idx % kNumSFBStagesPerLoad;
+                    if (sfb_stage_in_group_idx == 0 and cute::elect_one_sync()) {
+                        #pragma unroll
+                        for (uint32_t i = 0; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
+                            auto smem_ptr = smem_sfb[stage_idx] + i * kNumUTCCPAlignedElems;
+                            replace_smem_desc_addr(sf_desc, smem_ptr);
+                            cute_utccp_t::copy(sf_desc, kTmemStartColOfSFB + i * 4);
+                        }
+                    }
+                    __syncwarp();
 
-                // Commit to the mbarrier object
-                // No explicit `tcgen05.fence::before_thread_sync` is needed, as this is implicitly performed by `tcgen05.commit`
-                empty_barrier_arrive(k_block_idx == num_total_k_blocks - 1);
+                    // Issue UMMA in the leader CTA
+                    using mma_t = cute::conditional_t<kNumMulticast == 1, SM100_MMA_MXF8F6F4_SS, SM100_MMA_MXF8F6F4_2x1SM_SS>;
+                    const auto& a_desc_base_lo = __shfl_sync(0xffffffff, a_desc_lo, static_cast<int>(stage_idx));
+                    const auto& b_desc_base_lo = __shfl_sync(0xffffffff, b_desc_lo, static_cast<int>(stage_idx));
+                    if (cute::elect_one_sync()) {
+                        #pragma unroll
+                        for (uint32_t k = 0; k < BLOCK_K / UMMA_K; ++ k) {
+                            const uint32_t sfa_id = (kGranKA == 32 ? k : sfa_stage_in_group_idx);
+                            const uint32_t sfb_id = (kGranKB == 32 ? k : sfb_stage_in_group_idx);
+                            const auto& runtime_instr_desc = make_runtime_instr_desc_with_sf_id(instr_desc, sfa_id, sfb_id);
+
+                            b_desc.lo = advance_umma_desc_lo<kMajorB, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(b_desc_base_lo, 0, k * UMMA_K);
+                            #pragma unroll
+                            for (uint32_t w = 0; w < kNumMWaves; ++ w) {
+                                DG_STATIC_ASSERT((WAVE_BLOCK_M * BLOCK_K) % 128 == 0, "Invalid swizzling offset");
+                                a_desc.lo = advance_umma_desc_lo<kMajorA, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(a_desc_base_lo, w * WAVE_BLOCK_M * BLOCK_K, k * UMMA_K);
+                                mma_t::fma(a_desc, b_desc,
+                                           accum_stage_idx * kNumMWaves * BLOCK_N + w * BLOCK_N,
+                                           k_block_idx > 0 or k > 0,
+                                           runtime_instr_desc,
+                                           kTmemStartColOfSFA + w * (kNumUTCCPAlignedElems / 32),
+                                           kTmemStartColOfSFB);
+                            }
+                        }
+                    }
+
+                    // Commit to the mbarrier object
+                    // No explicit `tcgen05.fence::before_thread_sync` is needed, as this is implicitly performed by `tcgen05.commit`
+                    empty_barrier_arrive(k_block_idx == num_total_k_blocks - 1);
+                }
+            } else {
+                // Skip computation for invalid rows (m_indices == -1), drain pipeline barriers
+                for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
+                    with_sf_full_barriers[stage_idx]->wait(phase);
+                    empty_barrier_arrive(k_block_idx == num_total_k_blocks - 1);
+                }
             }
         }
 
@@ -460,6 +469,8 @@ sm100_fp8_gemm_1d1d_impl(int* grouped_layout,
             DG_STATIC_ASSERT(kNumEpilogueThreads == 128, "Epilogue threads not enough");
             DG_STATIC_ASSERT(BLOCK_N % STORE_BLOCK_N == 0, "Invalid block sizes");
 
+            const bool is_valid = scheduler.is_computation_valid(m_block_idx, 0);
+
             // Iterate over M waves
             #pragma unroll
             for (uint32_t w = 0; w < kNumMWaves; ++ w) {
@@ -500,26 +511,30 @@ sm100_fp8_gemm_1d1d_impl(int* grouped_layout,
                                         row * (kNumBankGroupBytes * 8) + col * kNumBankGroupBytes;  // In-atom offset
 
                         // Load from tensor memory, store into shared memory
-                        uint32_t values[kNumElemsPerBankGroup];
-                        if constexpr (cute::is_same_v<cd_dtype_t, float>) {
-                            // For FP32 output, read and store
-                            DG_STATIC_ASSERT(kNumElemsPerBankGroup == 4, "Invalid type");
-                            cute::SM100_TMEM_LOAD_32dp32b4x::copy(tmem_addr,
-                                values[0], values[1], values[2], values[3]);
-                            cutlass::arch::fence_view_async_tmem_load();
-                            st_shared(smem_ptr, values[0], values[1], values[2], values[3]);
+                        if (is_valid) {
+                            uint32_t values[kNumElemsPerBankGroup];
+                            if constexpr (cute::is_same_v<cd_dtype_t, float>) {
+                                // For FP32 output, read and store
+                                DG_STATIC_ASSERT(kNumElemsPerBankGroup == 4, "Invalid type");
+                                cute::SM100_TMEM_LOAD_32dp32b4x::copy(tmem_addr,
+                                    values[0], values[1], values[2], values[3]);
+                                cutlass::arch::fence_view_async_tmem_load();
+                                st_shared(smem_ptr, values[0], values[1], values[2], values[3]);
+                            } else {
+                                // For BF16 output, read, cast and store
+                                DG_STATIC_ASSERT(kNumElemsPerBankGroup == 8 and cute::is_same_v<cd_dtype_t, cutlass::bfloat16_t>, "Invalid type");
+                                cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem_addr,
+                                    values[0], values[1], values[2], values[3],
+                                    values[4], values[5], values[6], values[7]);
+                                cutlass::arch::fence_view_async_tmem_load();
+                                st_shared(smem_ptr,
+                                          cast_into_bf16_and_pack(values[0], values[1]),
+                                          cast_into_bf16_and_pack(values[2], values[3]),
+                                          cast_into_bf16_and_pack(values[4], values[5]),
+                                          cast_into_bf16_and_pack(values[6], values[7]));
+                            }
                         } else {
-                            // For BF16 output, read, cast and store
-                            DG_STATIC_ASSERT(kNumElemsPerBankGroup == 8 and cute::is_same_v<cd_dtype_t, cutlass::bfloat16_t>, "Invalid type");
-                            cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem_addr,
-                                values[0], values[1], values[2], values[3],
-                                values[4], values[5], values[6], values[7]);
-                            cutlass::arch::fence_view_async_tmem_load();
-                            st_shared(smem_ptr,
-                                      cast_into_bf16_and_pack(values[0], values[1]),
-                                      cast_into_bf16_and_pack(values[2], values[3]),
-                                      cast_into_bf16_and_pack(values[4], values[5]),
-                                      cast_into_bf16_and_pack(values[6], values[7]));
+                            st_shared(smem_ptr, 0u, 0u, 0u, 0u);
                         }
                     }
 

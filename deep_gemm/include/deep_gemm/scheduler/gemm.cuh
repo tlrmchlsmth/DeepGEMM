@@ -277,7 +277,6 @@ struct Scheduler {
         }
     }
 
-    // For SM90 only
     // ReSharper disable once CppNotAllPathsReturnValue
     CUTLASS_DEVICE bool is_computation_valid(const uint32_t& m_block_idx, const uint32_t& m_offset) const {
         if constexpr (kGemmType == GemmType::Normal or kGemmType == GemmType::Batched) {
