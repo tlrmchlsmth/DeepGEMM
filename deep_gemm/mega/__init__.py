@@ -95,16 +95,39 @@ def _transpose_sf_for_utccp(sf: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(sf).copy_(result)
 
 
+def _transform_block_fp8_sf_for_mega_moe(sf: torch.Tensor, mn: int, k: int) -> torch.Tensor:
+    assert sf.dtype == torch.float and sf.dim() == 3
+    assert mn % 128 == 0 and k % 128 == 0
+    assert sf.shape[1:] == (mn // 128, k // 128)
+
+    # MegaMoE's fused MMA pipeline consumes per-32 packed UE8M0 slots. Repeating each
+    # 128x128 FP8 weight scale into those slots preserves the block recipe exactly.
+    expanded_sf = sf.repeat_interleave(128, dim=1).repeat_interleave(4, dim=2)
+    return _C.transform_sf_into_required_layout(expanded_sf, mn, k, (1, 32), sf.size(0))
+
+
 def transform_weights_for_mega_moe(
     l1_weights: Tuple[torch.Tensor, torch.Tensor],
     l2_weights: Tuple[torch.Tensor, torch.Tensor]
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+    l1_w, l1_sf = l1_weights
+    l2_w, l2_sf = l2_weights
+    assert l1_w.dtype == l2_w.dtype
+
+    if l1_w.dtype == torch.float8_e4m3fn:
+        _, l1_n, l1_k = l1_w.shape
+        _, l2_n, l2_k = l2_w.shape
+        l1_sf = _transform_block_fp8_sf_for_mega_moe(l1_sf, l1_n, l1_k)
+        l2_sf = _transform_block_fp8_sf_for_mega_moe(l2_sf, l2_n, l2_k)
+    else:
+        assert l1_w.dtype == torch.int8
+
     # L1: interleave gate/up for weight and SF, then transpose SF for UTCCP.
-    l1_w = _interleave_weights(l1_weights[0])
-    l1_sf = _transpose_sf_for_utccp(_interleave_weights(l1_weights[1]))
+    l1_w = _interleave_weights(l1_w)
+    l1_sf = _transpose_sf_for_utccp(_interleave_weights(l1_sf))
     l1_transformed = (l1_w, l1_sf)
     # L2: only transpose SF for UTCCP.
-    l2_transformed = (l2_weights[0], _transpose_sf_for_utccp(l2_weights[1]))
+    l2_transformed = (l2_w, _transpose_sf_for_utccp(l2_sf))
     return l1_transformed, l2_transformed
 
 
