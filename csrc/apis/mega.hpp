@@ -163,6 +163,7 @@ static void fp8_fp4_mega_moe(
     // Tensor checks
     DG_HOST_ASSERT(get_major_type_ab(l1_weights) == cute::UMMA::Major::K);
     DG_HOST_ASSERT(get_major_type_ab(l2_weights) == cute::UMMA::Major::K);
+    DG_HOST_ASSERT(l1_weights.scalar_type() == l2_weights.scalar_type());
     const auto arch_major = device_runtime->get_arch_major();
     const auto [num_experts_per_rank, intermediate_hidden_before_act, hidden] =
         check_grouped_ab_fp8_fp4(l1_weights, cute::UMMA::Major::K, arch_major);

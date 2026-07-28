@@ -35,6 +35,8 @@ template <
     uint32_t kNumSMs, uint32_t kNumRanks,
     float kActivationClamp,
     bool kFastMath,
+    // Keep pre-dtype JIT launchers on the recovered block-FP8 path.
+    typename b_dtype_t = cutlass::float_e4m3_t,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -160,9 +162,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     );
 
     // Data types
-    // NOTES: activations are FP8 (e4m3), weights are FP4 (e2m1)
+    // NOTES: activations and the SwiGLU requant boundary are FP8 (e4m3). Weights
+    // may be FP4 (e2m1) or block-scaled FP8 (e4m3); both use packed UE8M0 SF slots.
     using a_dtype_t = cutlass::float_e4m3_t;
-    using b_dtype_t = cutlass::detail::float_e2m1_unpacksmem_t;
+    DG_STATIC_ASSERT(cute::is_same_v<b_dtype_t, cutlass::detail::float_e2m1_unpacksmem_t> or
+                     cute::is_same_v<b_dtype_t, cutlass::float_e4m3_t>, "Invalid weight dtype");
 
     // MMA configs
     // NOTES: always swap A/B, 2-CTA MMA, and matrices are K-major
